@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Otter Transcribe Console</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232f5cff'/%3E%3Cpath d='M9 13v6M13 10v12M17 8v16M21 11v10M25 14v4' stroke='white' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  </head>
+  <body>
+    <div class="app">
+      <aside class="sidebar" id="sidebar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32"><rect width="32" height="32" rx="9" fill="currentColor"/><path d="M9 13v6M13 10v12M17 8v16M21 11v10M25 14v4" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/></svg>
+          </span>
+          <span class="brand-name">Otter <span>Console</span></span>
+        </div>
+        <nav class="nav">
+          <a class="nav-item" href="#/home" data-view="home">
+            <svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+            Home
+          </a>
+          <a class="nav-item" href="#/files" data-view="files">
+            <svg viewBox="0 0 24 24"><path d="M9 18V5l12-2v13M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM21 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0z"/></svg>
+            Files
+            <span class="nav-badge" id="navFilesCount" hidden>0</span>
+          </a>
+          <a class="nav-item" href="#/log" data-view="log">
+            <svg viewBox="0 0 24 24"><path d="M5 4h14v16H5zM8 8h8M8 12h8M8 16h5"/></svg>
+            Activity log
+          </a>
+          <a class="nav-item" href="#/settings" data-view="settings">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>
+            Settings
+          </a>
+        </nav>
+        <div class="sidebar-foot">
+          <div class="shared-note">
+            <strong>Shared workspace</strong>
+            Everyone connected sees the same process and log, and anyone can start or stop it.
+          </div>
+          <button class="btn btn-ghost btn-sm signout" id="signOut" hidden>Sign out</button>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="topbar">
+          <button class="menu-btn" id="menuBtn" aria-label="Open menu">
+            <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+          </button>
+          <h1 id="pageTitle">Home</h1>
+          <div class="conn" id="conn" data-state="checking">
+            <span class="dot"></span>
+            <span id="connText">Connecting…</span>
+          </div>
+        </header>
+
+        <div class="banner" id="offlineBanner" hidden>
+          <svg viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
+          <div>
+            <strong>Backend not connected.</strong>
+            <span id="offlineDetail">Retrying automatically…</span>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="retryBtn">Retry now</button>
+        </div>
+
+        <!-- HOME -->
+        <section class="view" data-view="home" hidden>
+          <div class="hero card" data-mode="off" id="hero">
+            <div class="hero-left">
+              <div class="hero-eyebrow" id="heroEyebrow">Transcription engine</div>
+              <h2 class="hero-title" id="heroTitle">Checking status…</h2>
+              <p class="hero-sub" id="heroSub">Connecting to the backend.</p>
+            </div>
+            <div class="hero-wave" aria-hidden="true">
+              <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+            </div>
+            <div class="hero-actions">
+              <button class="btn btn-primary btn-lg" id="startBtn" disabled>
+                <svg viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+                <span>Start processing</span>
+              </button>
+              <button class="btn btn-danger-soft btn-lg" id="stopBtn" disabled>
+                <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+                <span>Stop</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="stats">
+            <div class="stat card"><div class="stat-label">Queued</div><div class="stat-value" id="statQueued">–</div></div>
+            <div class="stat card"><div class="stat-label">Processing</div><div class="stat-value" id="statProcessing">–</div></div>
+            <div class="stat card"><div class="stat-label">Completed</div><div class="stat-value" id="statDone">–</div></div>
+            <div class="stat card" id="statFailedCard"><div class="stat-label">Failed</div><div class="stat-value" id="statFailed">–</div></div>
+          </div>
+
+          <div class="grid">
+            <div class="card">
+              <div class="card-head"><h3>Progress</h3><span class="chip" id="stageChip">Idle</span></div>
+              <div id="progressBody"></div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h3>Latest files</h3><a class="link-btn" href="#/files">All files →</a></div>
+              <div id="latestFiles"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3>Recent activity</h3><a class="link-btn" href="#/log">Open full log →</a></div>
+            <pre class="tail" id="tail"></pre>
+          </div>
+        </section>
+
+        <!-- FILES -->
+        <section class="view" data-view="files" hidden>
+          <div class="card upload-card">
+            <label class="dropzone" id="dropzone" tabindex="0">
+              <input type="file" id="fileInput" multiple accept=".mp3,.wav,.m4a,.flac,.ogg,.aac,.wma,.mp4,.m4v,audio/*,video/mp4" hidden />
+              <svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>
+              <div class="dz-text"><strong>Drop audio here</strong> or click to choose files</div>
+              <div class="dz-sub">mp3, wav, m4a, flac, ogg, aac, wma, mp4, m4v · up to 500 MB each · one file per upload, sent one after another</div>
+            </label>
+            <div class="uploads" id="uploads"></div>
+          </div>
+          <div class="notice-bar" id="queueHint" hidden></div>
+          <div class="card table-card">
+            <div class="card-head">
+              <h3>Files</h3>
+              <span class="muted small" id="filesMeta"></span>
+            </div>
+            <div class="table-wrap">
+              <table class="files-table">
+                <thead><tr><th>File</th><th>Status</th><th>Size</th><th>Updated</th><th class="right">Actions</th></tr></thead>
+                <tbody id="filesBody"></tbody>
+              </table>
+            </div>
+            <div class="empty" id="filesEmpty" hidden><p class="empty-title">No files yet</p><p>Upload audio above to get started.</p></div>
+          </div>
+        </section>
+
+        <!-- TRANSCRIPT -->
+        <section class="view" data-view="transcript" hidden>
+          <div id="transcriptRoot"></div>
+        </section>
+
+        <!-- LOG -->
+        <section class="view" data-view="log" hidden>
+          <div class="card log-card">
+            <div class="log-toolbar">
+              <div class="search">
+                <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                <input id="logSearch" type="search" placeholder="Filter log lines…" autocomplete="off" />
+              </div>
+              <label class="toggle"><input type="checkbox" id="onlyErrors" /> <span>Errors only</span></label>
+              <label class="toggle"><input type="checkbox" id="autoScroll" checked /> <span>Auto-scroll</span></label>
+              <div class="spacer"></div>
+              <button class="btn btn-ghost btn-sm" id="copyLog">Copy</button>
+              <button class="btn btn-ghost btn-sm" id="downloadLog">Save as .txt</button>
+            </div>
+            <pre class="log" id="log"></pre>
+            <div class="log-foot muted small" id="logFoot">The log is held in memory on the server and is cleared when a new run starts.</div>
+          </div>
+        </section>
+
+        <!-- SETTINGS -->
+        <section class="view" data-view="settings" hidden>
+          <div class="card settings">
+            <h3>Processing</h3>
+            <label class="toggle"><input type="checkbox" id="autoStop" /> <span>Stop processing automatically when the queue is empty</span></label>
+            <p class="muted small">The processor keeps running and waiting after it finishes, and processes anything you upload or retry. With this on, it is stopped for you once every queued file is done, so nothing starts again until you press Start. This is a per-browser setting. Everyone shares one processor, so it applies when this page is open.</p>
+          </div>
+          <div class="card settings">
+            <h3>Backend connection</h3>
+            <p class="muted">The default comes from <code>VITE_API_BASE_URL</code> in <code>.env</code>. You can override it here for this browser.</p>
+            <form id="settingsForm">
+              <label for="baseUrl">API base URL</label>
+              <div class="input-row">
+                <input id="baseUrl" type="url" placeholder="http://127.0.0.1:8000" required />
+                <button class="btn btn-primary" type="submit">Save &amp; reconnect</button>
+                <button class="btn btn-ghost" type="button" id="resetUrl">Reset</button>
+              </div>
+              <p class="muted small">Default: <code id="defaultUrl"></code>. Some setups use port <code>8080</code>.</p>
+            </form>
+            <div class="settings-links"><a id="docsLink" target="_blank" rel="noopener">Open Swagger docs ↗</a></div>
+            <div class="notice">
+              <strong>Sign-in</strong>
+              <span id="authInfo">Checking whether the server needs a login…</span>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- LOGIN -->
+    <div class="login-overlay" id="login" hidden>
+      <form class="login-card card" id="loginForm" autocomplete="on">
+        <div class="login-brand">
+          <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32"><rect width="32" height="32" rx="9" fill="currentColor"/><path d="M9 13v6M13 10v12M17 8v16M21 11v10M25 14v4" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/></svg></span>
+          <span class="brand-name">Otter <span>Console</span></span>
+        </div>
+        <h2>Sign in</h2>
+        <p class="muted" id="loginMsg">This server requires a login.</p>
+        <label for="loginUser">Username</label>
+        <input id="loginUser" name="username" autocomplete="username" value="admin" required />
+        <label for="loginPass">Password</label>
+        <input id="loginPass" name="password" type="password" autocomplete="current-password" required />
+        <div class="form-error" id="loginError" role="alert" hidden></div>
+        <button class="btn btn-primary btn-lg" id="loginBtn" type="submit">Sign in</button>
+        <details class="login-server">
+          <summary>Backend: <span id="loginBase"></span></summary>
+          <div class="input-row">
+            <input id="loginBaseInput" type="url" placeholder="http://127.0.0.1:8000" />
+            <button class="btn btn-ghost btn-sm" type="button" id="loginBaseSave">Use</button>
+          </div>
+        </details>
+      </form>
+    </div>
+
+    <div class="toasts" id="toasts" aria-live="polite"></div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

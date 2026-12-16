@@ -1,0 +1,16 @@
+{
+  "name": "otter-transcribe-console",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "mock": "node mock/mock-backend.mjs",
+    "mock:auth": "API_PASSWORD=demo node mock/mock-backend.mjs"
+  },
+  "devDependencies": {
+    "vite": "^5.4.11"
+  }
+}
