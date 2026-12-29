@@ -408,10 +408,10 @@ a.btn { display: inline-flex; }
 
 /* Time column and per-file progress */
 .tcell { font-size: 12.5px; line-height: 1.5; }
-.tline { color: var(--muted); }
-.tline b { color: var(--text-2); font-weight: 600; font-variant-numeric: tabular-nums; }
-.tline.total, .tline.total .tlabel { color: var(--text); font-weight: 600; }
-.tline.total b { color: var(--ok); }
+.tm-line { color: var(--muted); }
+.tm-line b { color: var(--text-2); font-weight: 600; font-variant-numeric: tabular-nums; }
+.tm-line.total, .tm-line.total .tm-label { color: var(--text); font-weight: 600; }
+.tm-line.total b { color: var(--ok); }
 .fprog { display: flex; align-items: center; gap: 8px; margin-top: 6px; min-width: 150px; }
 .fprog .bar { flex: 1; margin-top: 0; }
 .fprog-num { font-size: 12px; font-weight: 600; color: var(--primary); font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -430,3 +430,12 @@ a.btn { display: inline-flex; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; flex-wrap: wrap; }
 .modal .btn:focus-visible { outline: 3px solid var(--primary-100); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { .modal-backdrop, .modal { transition: none; } }
+
+/* The line or speaker turn that is being spoken (set by src/player.js) */
+.tline, .turn { transition: background-color 0.15s ease, box-shadow 0.15s ease; }
+.tline { padding: 6px 8px; margin: 0 -8px; border-radius: 8px; }
+.turn { padding: 8px 10px; margin: -8px -10px; border-radius: 12px; }
+.tline.now-row, .turn.now-row { background: var(--primary-50); box-shadow: inset 3px 0 0 var(--primary); }
+.tv-note { margin: 0 0 12px; }
+/* In the conversation, words are spans inside the turn text */
+.turn-text .w.spoken { color: var(--primary); }

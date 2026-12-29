@@ -2,6 +2,7 @@ import { createPlayer } from './player.js'
 import { h, loadingBlock } from './dom.js'
 import { renderConversation, renderMarkdown } from './markdown.js'
 import { formatSeconds, str } from './util.js'
+import { followConversation } from './follow.js'
 
 const TABS = [
   { key: 'summary', label: 'Summary' },
@@ -104,14 +105,19 @@ export function mountTranscript(root, { onBack, onDownload, onCopy, scope }) {
         : null
       if (useWords) {
         const spans = []
-        const lines = groupWords(d.words).map((g) => h('div', { class: `tline${showTimes ? '' : ' no-ts'}` },
-          showTimes ? h('span', { class: 'ts' }, g.time != null ? formatSeconds(g.time) : '') : null,
-          h('p', null, g.items.map((w) => {
-            const el = h('span', { class: 'w', onclick: w.time != null ? () => player.seek(w.time) : null }, w.word)
-            if (w.time != null) spans.push({ el, time: w.time, text: w.word })
-            return [el, ' ']
-          })),
-        ))
+        const lines = groupWords(d.words).map((g) => {
+          const mine = [] // the words of this line: the line is highlighted while one of them is spoken
+          const row = h('div', { class: `tline${showTimes ? '' : ' no-ts'}` },
+            showTimes ? h('span', { class: 'ts' }, g.time != null ? formatSeconds(g.time) : '') : null,
+            h('p', null, g.items.map((w) => {
+              const el = h('span', { class: 'w', onclick: w.time != null ? () => player.seek(w.time) : null }, w.word)
+              if (w.time != null) mine.push({ el, time: w.time, text: w.word })
+              return [el, ' ']
+            })),
+          )
+          for (const s of mine) { s.row = row; spans.push(s) }
+          return row
+        })
         player.setWords(spans)
         wrap.append(...[bar, h('div', { class: 'muted small' }, 'Timestamps are in seconds from the start and may be estimates. With audio loaded, click a word to jump to it.'), ...lines].filter(Boolean))
       } else {
@@ -144,7 +150,14 @@ export function mountTranscript(root, { onBack, onDownload, onCopy, scope }) {
       )
     }
     if (tab === 'conversation') {
-      return d.conversation ? renderConversation(d.conversation) : empty('No conversation', 'No formatted conversation was generated for this file. Older transcripts may not have one.')
+      if (!d.conversation) return empty('No conversation', 'No formatted conversation was generated for this file. Older transcripts may not have one.')
+      const convo = renderConversation(d.conversation)
+      // With timing, each spoken word and its speaker turn light up while the audio plays; click a word to jump there.
+      const follows = followConversation(convo, d.words, player)
+      return h('div', null,
+        follows && !player.hasAudio() ? h('div', { class: 'muted small tv-note' }, 'Choose or load the audio at the top, then press play: each word and speaker turn is highlighted as it is spoken. Click a word to jump to it.') : null,
+        convo,
+      )
     }
     if (tab === 'summary') {
       if (!d.summary && !d.chunkSummaries.length) return empty('No summary', 'No summary was generated for this file. Older transcripts may not have one.')

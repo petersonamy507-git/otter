@@ -49,6 +49,7 @@ export function createPlayer({ scope = () => '' } = {}) {
   let url = null
   let words = [] // [{el, time}] sorted by time
   let active = -1
+  let activeRow = null // the highlighted line or turn
   let frame = 0
   let changed = () => {}
   let wordCb = () => {}
@@ -105,6 +106,9 @@ export function createPlayer({ scope = () => '' } = {}) {
         w.el.classList.toggle('now', n === i)
       })
       active = i
+      // The line (or speaker turn) that holds the current word is highlighted too
+      const row = i >= 0 ? words[i].row ?? null : null
+      if (row !== activeRow) { activeRow?.classList.remove('now-row'); row?.classList.add('now-row'); activeRow = row }
       if (i >= 0 && !audio.paused) words[i].el.scrollIntoView({ block: 'nearest' })
     }
     quiet = q
@@ -275,7 +279,10 @@ export function createPlayer({ scope = () => '' } = {}) {
     },
     isFetching: () => fetching,
     isRemote: () => remote,
+    /** list: [{ el, time, text, row? }]. row is the line or turn that contains the word, highlighted while it is spoken. */
     setWords(list) {
+      activeRow?.classList.remove('now-row')
+      activeRow = null
       words = [...list].sort((a, b) => a.time - b.time)
       active = -1
       quiet = false

@@ -440,7 +440,7 @@ function timeParts(f) {
 function timeEls(f) {
   const parts = timeParts(f)
   if (!parts.length) return [h('span', { class: 'muted' }, '–')]
-  return parts.map(([label, value]) => h('div', { class: label === 'Total' ? 'tline total' : 'tline' }, h('span', { class: 'tlabel' }, label), ' ', h('b', null, value)))
+  return parts.map(([label, value]) => h('div', { class: label === 'Total' ? 'tm-line total' : 'tm-line' }, h('span', { class: 'tm-label' }, label), ' ', h('b', null, value)))
 }
 
 /** How much of this file is done, as a bar and a percentage. Only the file being processed has one. */
