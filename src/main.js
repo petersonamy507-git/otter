@@ -4,9 +4,9 @@ import { h, loadingBlock } from './dom.js'
 import { mountTranscript } from './transcript.js'
 import { STAGES, copyText, formatBytes, formatDate, stageLabel, str } from './util.js'
 
-const STATUS_POLL_MS = 1500 // while running (docs: about every 1.5 s)
+const STATUS_POLL_MS = 2000 // while running
+const UPLOAD_POLL_MS = 5000 // while a file is being sent: pieces and polls share one connection
 const STATUS_IDLE_MS = 5000 // while stopped, to notice runs started by other users
-const FILES_POLL_MS = 5000
 const HEALTH_RETRY_MS = 5000
 const MAX_MISSED = 3 // failed polls in a row before showing offline (slow tunnels drop some requests)
 const ALLOWED_EXT = ['mp3', 'wav', 'm4a', 'flac', 'ogg', 'aac', 'wma', 'mp4', 'm4v']
@@ -30,11 +30,19 @@ const S = {
   stopMessage: '',
   idlePolls: 0,
   autoStopping: false,
-  status: { running: false, log_line_count: 0, stage: 'idle', current_file: null, chunk_current: null, chunk_total: null },
+  status: { running: false, log_line_count: 0, stage: 'idle', current_file: null, chunk_current: null, chunk_total: null, paused: null, notice: null },
   files: null, // null = not loaded yet
   lineCount: -1,
+  logEpoch: undefined,
+  legacy: false, // true: the server has no /api/overview
+  slowMs: 0,
+  lastMs: 0,
   logText: '',
   retrying: new Set(),
+  processNow: new Map(), // file name -> when Process now was pressed
+  deleting: new Set(),
+  openTab: '',
+  viewing: '',
   uploads: [],
   view: 'home',
   retryTimer: null,
@@ -74,8 +82,12 @@ function makePoller(fn, delay) {
   }
 }
 
-const statusPoller = makePoller(() => pollStatus(S.gen), () => (S.status.running || S.starting || S.stopping ? STATUS_POLL_MS : STATUS_IDLE_MS))
-const filesPoller = makePoller(() => pollFiles(S.gen), () => FILES_POLL_MS)
+// One poller, one request: /api/overview. At most one request every 2 s while running (5 s otherwise); 5 s while a file is being uploaded.
+const statusPoller = makePoller(() => pollOverview(S.gen), () => {
+  const base = S.status.running || S.starting || S.stopping ? STATUS_POLL_MS : STATUS_IDLE_MS
+  return Math.max(api.isUploading() ? UPLOAD_POLL_MS : base, S.slowMs || 0)
+})
+const filesPoller = { start() {}, stop() {}, kick() {} } // files now come with every overview poll
 
 function stopPollers() { statusPoller.stop(); filesPoller.stop() }
 
@@ -201,7 +213,7 @@ function signOut() {
 function handleErr(err, gen) {
   if (gen !== S.gen) return
   if (err.unauthorized) return // login screen already shown
-  if (err.network) {
+  if (err.network || (err.status >= 502 && err.status <= 504)) { // no answer, or a proxy/tunnel saying the backend is down
     if (++S.missed >= MAX_MISSED) goOffline(err)
     return
   }
@@ -217,27 +229,78 @@ function normStatus(s) {
     current_file: s.current_file ?? null,
     chunk_current: s.chunk_current ?? null,
     chunk_total: s.chunk_total ?? null,
+    paused: typeof s.paused === 'boolean' ? s.paused : null, // null: an older server that does not say
+    notice: str(s.notice) || null,
   }
 }
 
-async function pollStatus(gen) {
+/** True when a file uploaded now starts by itself (processor on, not stopped). */
+function startsByItself() {
+  const { paused } = S.status
+  return paused === null ? S.running : !paused
+}
+
+/**
+ * One poll = one request: GET /api/overview (status, files and new log lines together). Only one runs at a time;
+ * a call made while one is running waits for it. Older servers without /api/overview get the three separate calls.
+ */
+let curPoll = null
+let nextPoll = null
+function pollOverview(gen) {
+  if (!curPoll) { curPoll = doPoll(gen).finally(() => { curPoll = null }); return curPoll }
+  if (!nextPoll) nextPoll = curPoll.then(() => { nextPoll = null; return pollOverview(gen) })
+  return nextPoll
+}
+
+async function fetchOverview() {
+  if (!S.legacy) {
+    try { return await api.overview(S.lineCount < 0 ? 0 : S.lineCount, S.lineCount < 0 ? undefined : S.logEpoch) } catch (err) {
+      if (err.status !== 404 && err.status !== 405) throw err
+      S.legacy = true // an older server: no /api/overview
+    }
+  }
+  const status = await api.status()
+  const files = await api.files()
+  let log = null
+  const next = normStatus(status)
+  if (next.log_line_count !== S.lineCount || (S.status.running && !next.running)) {
+    const l = await api.log()
+    log = { text: str(l.text), line_count: Number(l.line_count) || 0, reset: true, epoch: undefined }
+  }
+  return { status, files, log }
+}
+
+async function doPoll(gen) {
+  const t0 = Date.now()
   try {
-    const next = normStatus(await api.status())
+    const o = await fetchOverview()
     if (gen !== S.gen) return
     S.missed = 0
+    S.lastMs = Date.now() - t0
+    // A slow answer doubles the wait (up to 15 s). A quick one goes back to normal.
+    S.slowMs = S.lastMs > 2000 ? Math.min(15000, Math.max(4000, (S.slowMs || 2000) * 2)) : 0
+    if ($('conn').dataset.state === 'ok') $('connText').textContent = S.slowMs ? 'Connected (slow)' : 'Connected'
+    const next = normStatus(o.status || {})
     const prev = S.status
     S.status = next
     S.running = next.running
-    if (!prev.running && next.running) S.lineCount = -1 // a new run clears the server log
+    S.files = Array.isArray(o.files?.files) ? o.files.files : S.files || []
+    for (const [n, since] of S.processNow) {
+      const f = S.files.find((x) => x.name === n)
+      if (matchesFile(next.current_file, n, f) || Date.now() - since > PROCESS_NOW_MS) S.processNow.delete(n)
+    }
+    if (o.log) {
+      S.logText = o.log.reset ? str(o.log.text) : o.log.text ? `${S.logText}${S.logText ? '\n' : ''}${str(o.log.text)}` : S.logText
+      S.lineCount = Number(o.log.line_count) || 0
+      S.logEpoch = o.log.epoch
+      renderLog()
+    }
     const ended = prev.running && !next.running
-    if (next.log_line_count !== S.lineCount || ended) await fetchLog(gen)
-    if (gen !== S.gen) return
     if (ended) {
       if (S.stopRequested) { toast(S.stopMessage || 'Processing stopped.', 'info', S.stopMessage ? 9000 : 4500); S.stopMessage = '' }
-      else toast('Processing ended unexpectedly. Check the log for errors.', 'error', 9000)
+      else if (!S.processNow.size && next.paused !== true) toast('Processing ended unexpectedly. Check the log for errors.', 'error', 9000)
     }
     if (!next.running) { S.stopping = false; S.stopRequested = false }
-    if (prev.current_file !== next.current_file || prev.running !== next.running) filesPoller.kick()
     render()
     maybeAutoStop(next, gen)
   } catch (err) { handleErr(err, gen) }
@@ -245,6 +308,7 @@ async function pollStatus(gen) {
 
 /** Stops the processor once it has gone idle with nothing queued, so it does not keep taking new files by itself. */
 async function maybeAutoStop(next, gen) {
+  if (next.paused !== null) { S.idlePolls = 0; return } // the server reports paused: it starts new uploads by itself and Stop is the user's choice
   if (!getAutoStop() || !next.running || next.stage !== 'idle' || S.starting || S.stopping || S.autoStopping) { S.idlePolls = 0; return }
   if (S.uploads.some((u) => u.state === 'waiting' || u.state === 'uploading')) { S.idlePolls = 0; return }
   if (++S.idlePolls < 2) return // idle on two checks in a row, not just between two files
@@ -257,25 +321,6 @@ async function maybeAutoStop(next, gen) {
     if (files.some((f) => f.status === 'queued' || f.status === 'processing')) return
     await onStop('Every queued file is done, so processing was stopped. It will not start again until you press Start. (Change this in Settings.)')
   } catch (err) { handleErr(err, gen) } finally { S.autoStopping = false; S.idlePolls = 0 }
-}
-
-async function fetchLog(gen) {
-  const l = await api.log()
-  if (gen !== S.gen) return
-  S.logText = str(l.text)
-  S.lineCount = Number(l.line_count) || 0
-  renderLog()
-}
-
-async function pollFiles(gen) {
-  try {
-    const res = await api.files()
-    if (gen !== S.gen) return
-    S.missed = 0
-    S.files = Array.isArray(res?.files) ? res.files : []
-    renderFiles()
-    renderStats()
-  } catch (err) { handleErr(err, gen) }
 }
 
 /* ------------------------------ actions ------------------------------ */
@@ -338,6 +383,83 @@ async function onRetry(file, btn) {
   }
 }
 
+const PROCESS_NOW_MS = 90000
+/** Does the status's current_file mean this list entry? (It may be the stem or the file name with extension.) */
+function matchesFile(current, name, f) {
+  if (!current) return false
+  const c = String(current).toLowerCase()
+  return c === name.toLowerCase() || (!!f?.filename && c === String(f.filename).toLowerCase()) || c.replace(/\.[^.]*$/, '') === name.toLowerCase()
+}
+
+async function onProcessNow(f) {
+  if (S.processNow.has(f.name)) return
+  const other = S.status.current_file
+  if (S.running && S.status.stage !== 'idle' && other && !matchesFile(other, f.name, f)
+      && !window.confirm(`${other} is being processed right now. Process now interrupts it, and it starts again from the beginning later. Continue with ${f.name}?`)) return
+  S.processNow.set(f.name, Date.now())
+  renderFiles()
+  try {
+    const res = await api.process(f.name, { now: true })
+    if (!res.ok) throw new ApiError(res.message || 'Could not start this file')
+    toast(res.message || `${f.name} is being processed.`, 'success')
+  } catch (err) {
+    if (err.network) { // no reply is not a failure: the server may have started it. Look.
+      await pollOverview(S.gen).catch(() => {})
+      const cur = (S.files || []).find((x) => x.name === f.name)
+      if (S.status.running && (matchesFile(S.status.current_file, f.name, cur) || cur?.status === 'processing')) return toast(`${f.name} is being processed.`, 'success')
+      S.processNow.delete(f.name)
+      return toast(`No reply to Process now (${err.message}). Check the file list, then try again if it did not start.`, 'error', 9000)
+    }
+    S.processNow.delete(f.name)
+    if (!err.unauthorized) toast(`Process now: ${err.message}`, 'error', 9000)
+  } finally {
+    renderFiles()
+    statusPoller.kick()
+    filesPoller.kick()
+  }
+}
+
+async function onDelete(f) {
+  if (S.deleting.has(f.name)) return
+  if (!window.confirm(`Delete ${f.name} and its transcript? This cannot be undone.`)) return
+  S.deleting.add(f.name)
+  renderFiles()
+  try {
+    const res = await api.deleteFile(f.name)
+    if (!res.ok) throw new ApiError(res.message || 'Could not delete')
+    S.files = (S.files || []).filter((x) => x.name !== f.name)
+    S.processNow.delete(f.name)
+    await transcriptView.purge(f.name)
+    if (S.view === 'transcript' && S.viewing === f.name) location.hash = '#/files' // do not keep showing a deleted file
+    toast(res.message || `${f.name} deleted.`, 'success')
+  } catch (err) {
+    if (err.network) { // the server may have deleted it after the browser gave up. Look before saying anything.
+      await pollOverview(S.gen).catch(() => {})
+      if (S.files && !S.files.some((x) => x.name === f.name)) {
+        await transcriptView.purge(f.name)
+        if (S.view === 'transcript' && S.viewing === f.name) location.hash = '#/files'
+        return toast(`${f.name} deleted.`, 'success')
+      }
+      return toast(`No reply to Delete (${err.message}). ${f.name} is still listed. Try again.`, 'error', 9000)
+    }
+    if (!err.unauthorized) toast(err.status === 404 ? `${f.name} was already deleted.` : `Delete failed: ${err.message}`, err.status === 404 ? 'info' : 'error', 9000)
+  } finally {
+    S.deleting.delete(f.name)
+    renderFiles(); renderStats()
+    filesPoller.kick(); statusPoller.kick()
+  }
+}
+
+/** The "Stopped" banner and the server's notice. */
+function renderBars() {
+  const ok = S.connected && S.authed
+  $('pausedBar').hidden = !(ok && S.status.paused)
+  $('pausedStart').disabled = S.starting || S.running
+  const n = ok ? S.status.notice : null
+  $('noticeBar').hidden = !n
+  if (n) $('noticeText').textContent = n
+}
+
 async function downloadTranscript(name, btn) {
   if (btn) { btn.disabled = true; btn.classList.add('is-loading') }
   try {
@@ -392,20 +514,22 @@ function queueUploads(fileList) {
 
 async function uploadOne(file, item) {
   if (!S.authed) { item.state = 'error'; item.msg = 'Not signed in'; return renderUploads() }
+  if (item.cancelled) return
   item.state = 'uploading'
+  item.ctl = new AbortController()
   renderUploads()
   try {
-    await api.upload(file, (p) => { item.pct = p; renderUploads() })
+    await api.uploadFile(file, (p) => { item.pct = p; renderUploads() }, { signal: item.ctl.signal, onNote: (n) => { item.note = n; renderUploads() } })
     transcriptView.remember(file.name.replace(/\.[^.]*$/, ''), file) // its transcript can then play this audio without picking it again
     item.state = 'done'
     item.pct = 1
-    item.msg = S.running ? 'Uploaded. Processing is on, so it starts by itself' : 'Uploaded. It waits until you press Start'
-    filesPoller.kick()
+    item.msg = startsByItself() ? 'Uploaded. It starts processing by itself' : 'Uploaded. Processing is stopped, so it waits until you press Start'
+    statusPoller.kick() // one poll shows the new file
     setTimeout(() => { S.uploads = S.uploads.filter((u) => u !== item); renderUploads() }, 8000)
   } catch (err) {
-    item.state = 'error'
-    item.msg = err.message
+    if (item.cancelled) { S.uploads = S.uploads.filter((u) => u !== item) } else { item.state = 'error'; item.msg = err.message }
   }
+  item.note = ''
   renderUploads()
 }
 
@@ -418,6 +542,7 @@ function render() {
   $('startBtn').querySelector('span').textContent = starting ? 'Starting…' : 'Start processing'
   $('stopBtn').querySelector('span').textContent = stopping ? 'Stopping…' : 'Stop'
   updateAuthUi()
+  renderBars()
   renderHero()
   renderProgress()
   renderStats()
@@ -437,7 +562,8 @@ function renderHero() {
     title = stageLabel(st.stage, true)
     sub = st.current_file ? st.current_file : st.stage === 'idle' ? (getAutoStop() ? 'The queue is empty, so processing will stop by itself.' : 'Processing is ON and checks for new audio every 10 seconds. Anything you upload now starts by itself. Press Stop to turn it off.') : 'Preparing…'
     mode = st.stage === 'idle' ? 'idle' : st.stage === 'loading' ? 'busy' : 'live'
-  } else { title = 'Not running'; sub = S.logText ? 'The last run’s log is still available.' : 'Upload audio, then press Start to process the queue.'; mode = 'off' }
+  } else if (S.status.paused) { title = 'Paused'; sub = 'Processing is paused. Press Start to process the queue.'; mode = 'off' }
+  else { title = 'Not running'; sub = S.logText ? 'The last run’s log is still available.' : 'Upload audio, then press Start to process the queue.'; mode = 'off' }
   $('heroTitle').textContent = title
   $('heroSub').textContent = sub
   $('hero').dataset.mode = mode
@@ -499,8 +625,8 @@ function renderQueueHint() {
   if (!S.authed || !queued) { el.hidden = true; return }
   el.hidden = false
   el.replaceChildren(
-    h('span', null, S.running ? `${queued} file${queued === 1 ? '' : 's'} queued. Processing is running and will pick ${queued === 1 ? 'it' : 'them'} up.` : `${queued} file${queued === 1 ? '' : 's'} queued. Processing is not running.`),
-    S.running ? null : h('button', { class: 'btn btn-primary btn-sm', disabled: S.starting || !S.connected, onclick: onStart }, 'Start processing'),
+    h('span', null, S.running || startsByItself() ? `${queued} file${queued === 1 ? '' : 's'} queued. ${queued === 1 ? 'It' : 'They'} will be processed one at a time.` : `${queued} file${queued === 1 ? '' : 's'} queued. Processing is stopped, so ${queued === 1 ? 'it waits' : 'they wait'} for Start.`),
+    S.running || startsByItself() ? null : h('button', { class: 'btn btn-primary btn-sm', disabled: S.starting || !S.connected, onclick: onStart }, 'Start processing'),
   )
 }
 
@@ -510,7 +636,15 @@ function fileActions(f, compact = false) {
     acts.push(h('a', { class: 'btn btn-ghost btn-sm', href: `#/transcripts/${encodeURIComponent(f.name)}` }, 'View'))
     if (!compact) acts.push(h('button', { class: 'btn btn-ghost btn-sm', onclick: (e) => downloadTranscript(f.name, e.currentTarget) }, 'Download'))
   }
+  if (!compact && f.status === 'completed' && f.has_transcript && (f.has_audio ?? !!f.filename)) {
+    acts.push(h('a', { class: 'btn btn-ghost btn-sm', href: `#/transcripts/${encodeURIComponent(f.name)}`, onclick: () => { S.openTab = 'play' } }, '▶ Play'))
+  }
   if (f.can_retry) acts.push(h('button', { class: 'btn btn-danger-soft btn-sm', disabled: S.retrying.has(f.name), onclick: (e) => onRetry(f, e.currentTarget) }, 'Retry'))
+  if (!compact && (f.status === 'queued' || f.can_retry) && (f.has_audio ?? !!f.filename) && f.status !== 'processing') {
+    const busy = S.processNow.has(f.name)
+    acts.push(h('button', { class: `btn btn-primary btn-sm${busy ? ' is-loading' : ''}`, disabled: busy, onclick: (e) => onProcessNow(f) }, busy ? 'Starting…' : 'Process now'))
+  }
+  if (!compact) acts.push(h('button', { class: `btn btn-danger-soft btn-sm${S.deleting.has(f.name) ? ' is-loading' : ''}`, disabled: S.deleting.has(f.name), onclick: () => onDelete(f) }, 'Delete'))
   return acts
 }
 
@@ -519,6 +653,33 @@ function fileActions(f, compact = false) {
  * Finished files without audio are normal (their audio was deleted when processed), so they show nothing.
  * A failed file without audio is the one case worth a note, because it cannot be retried.
  */
+/** What a queued or processing file is really waiting for (it stays queued while the AI models load, 10 to 30 s). */
+function fileLabel(f) {
+  const s = S.status
+  if (f.status === 'processing') return progressLabel(s)
+  if (f.status === 'queued') {
+    if (s.paused) return 'Paused. Press Start, or Process now on this file'
+    if (!s.running) return s.paused === null ? 'Waiting for processing to start…' : 'Waiting for the server to start processing…'
+    if (s.stage === 'loading') return 'Loading the AI models (10 to 30 s)…'
+    return `Waiting in line (now: ${s.current_file ?? '…'})`
+  }
+  return f.status
+}
+
+function progressLabel(s) {
+  const n = s.chunk_total ? ` ${s.chunk_current ?? 0}/${s.chunk_total}` : ''
+  switch (s.stage) {
+    case 'loading': return 'Loading the AI models…'
+    case 'preparing': return 'Preparing…'
+    case 'transcribing': return `Transcribing${n}`
+    case 'aligning': return 'Aligning words with time…'
+    case 'formatting': return `Formatting${n}`
+    case 'summarizing': return 'Summarizing…'
+    case 'saving': return 'Saving…'
+    default: return 'Working…'
+  }
+}
+
 function audioNote(f) {
   const hasAudio = f.has_audio ?? !!f.filename
   if (hasAudio) return `♪ ${f.filename || 'Audio available'}`
@@ -534,7 +695,7 @@ function renderFiles() {
     const [cls, label] = STATUS_CHIP[f.status] || ['chip', str(f.status) || 'Unknown']
     return h('tr', null,
       h('td', { class: 'fname' }, h('div', { class: 'fn' }, f.name), audioNote(f) ? h('div', { class: 'fsub' }, audioNote(f)) : null),
-      h('td', null, h('span', { class: cls }, label)),
+      h('td', null, h('span', { class: cls }, label), (f.status === 'queued' || f.status === 'processing') ? h('div', { class: 'fsub' }, fileLabel(f)) : null),
       h('td', null, formatBytes(f.size_bytes)),
       h('td', null, formatDate(f.modified_at)),
       h('td', { class: 'right' }, h('div', { class: 'row-actions' }, fileActions(f))),
@@ -560,14 +721,22 @@ function renderFiles() {
   })))
 }
 
+function cancelUpload(u) {
+  u.cancelled = true
+  if (u.ctl) u.ctl.abort() // also deletes the half-sent upload on the server
+  S.uploads = S.uploads.filter((x) => x !== u)
+  renderUploads()
+}
+
 function renderUploads() {
   $('uploads').replaceChildren(...S.uploads.map((u) => h('div', { class: `upload ${u.state}` },
     h('div', { class: 'u-main' },
       h('span', { class: 'u-name' }, u.name),
-      h('span', { class: 'u-meta' }, u.state === 'uploading' ? `${Math.round(u.pct * 100)}% of ${formatBytes(u.size)}` : u.state === 'waiting' ? 'Waiting…' : u.msg || formatBytes(u.size)),
+      h('span', { class: 'u-meta' }, u.state === 'uploading' ? `${Math.round(u.pct * 100)}% of ${formatBytes(u.size)}${u.note ? ` · ${u.note}` : ''}` : u.state === 'waiting' ? 'Waiting…' : u.msg || formatBytes(u.size)),
     ),
     h('div', { class: 'bar small' }, h('div', { class: 'bar-fill', style: `width:${u.state === 'error' ? 100 : Math.round(u.pct * 100)}%` })),
     u.state === 'error' ? h('button', { class: 'link-btn', onclick: () => { S.uploads = S.uploads.filter((x) => x !== u); renderUploads() } }, 'Dismiss') : null,
+    u.state === 'uploading' || u.state === 'waiting' ? h('button', { class: 'link-btn', onclick: () => cancelUpload(u) }, 'Cancel') : null,
   )))
 }
 
@@ -618,6 +787,7 @@ function route() {
   const param = rest.length ? decodeURIComponent(rest.join('/')) : ''
   if (view === 'transcript' && !param) view = 'files'
   S.view = view
+  S.viewing = view === 'transcript' ? param : ''
   document.querySelectorAll('.view').forEach((v) => (v.hidden = v.dataset.view !== view))
   document.querySelectorAll('.nav-item').forEach((n) => n.classList.toggle('active', n.dataset.view === (view === 'transcript' ? 'files' : view)))
   $('pageTitle').textContent = TITLES[view]
@@ -642,7 +812,8 @@ async function loadTranscript(name) {
     // Play from the server when the file list says it has the audio (has_audio). Unknown: try it, fall back if it fails.
     const entry = (S.files || []).find((f) => f.name === name)
     const hasAudio = entry ? (entry.has_audio ?? !!entry.filename) : true
-    transcriptView.show(t, hasAudio ? api.audioUrl(name) : null)
+    const openTab = S.openTab; S.openTab = ''
+    transcriptView.show(t, hasAudio ? api.audioUrl(name) : null, hasAudio ? openTab : '')
   } catch (err) {
     if (req !== transcriptReq || err.unauthorized) return
     transcriptView.error(name, err.status === 404 ? 'There is no transcript with this name.' : err.message, err.status === 404, () => loadTranscript(name))
@@ -661,6 +832,7 @@ function init() {
   $('startBtn').addEventListener('click', onStart)
   $('stopBtn').addEventListener('click', onStop)
   $('retryBtn').addEventListener('click', connect)
+  $('pausedStart').addEventListener('click', onStart)
   $('autoStop').checked = getAutoStop()
   $('autoStop').addEventListener('change', (e) => { setAutoStop(e.target.checked); toast(e.target.checked ? 'Processing will stop by itself when the queue is empty.' : 'Processing will keep running and take new files by itself until you press Stop.', 'info') })
   $('signOut').addEventListener('click', signOut)

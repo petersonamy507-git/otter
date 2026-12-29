@@ -1,4 +1,4 @@
-// Client for the Audio Transcription API (all 12 endpoints).
+// Client for the Audio Transcription API (all endpoints, including /api/overview).
 // Base URL: VITE_API_BASE_URL, with a per-browser override saved from the Settings page.
 // Auth: optional. When the server reports auth_required, a bearer token is kept in localStorage.
 
@@ -88,7 +88,7 @@ function handle401(auth, status) {
   return false
 }
 
-async function request(method, path, { timeout = 20000, json, auth = true, blob = false } = {}) {
+async function request(method, path, { timeout = 15000, json, auth = true, blob = false } = {}) {
   const headers = { ...authHeaders(auth) }
   let body
   if (json !== undefined) { headers['Content-Type'] = 'application/json'; body = JSON.stringify(json) }
@@ -128,28 +128,201 @@ async function getWithRetry(path, options, attempts = 3) {
   }
 }
 
-/** Upload with progress (fetch cannot report upload progress). Do not set Content-Type: the browser adds the boundary. */
-function upload(file, onProgress) {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+/**
+ * XHR request with upload progress (fetch cannot report it). For a FormData body do not set Content-Type:
+ * the browser adds the boundary.
+ */
+function xhrSend(method, path, { body, headers = {}, onProgress, timeout = 30 * 60 * 1000, signal } = {}) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
-    xhr.open('POST', `${baseUrl}/api/files`)
+    xhr.open(method, `${baseUrl}${path}`)
     if (hasToken()) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
-    xhr.timeout = 30 * 60 * 1000
+    for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v)
+    xhr.timeout = timeout
     xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total) }
     xhr.onerror = () => reject(new ApiError('Backend not reachable', { network: true }))
     xhr.ontimeout = () => reject(new ApiError('The upload timed out', { network: true }))
     xhr.onload = () => {
-      let body = null
-      try { body = JSON.parse(xhr.responseText) } catch { /* not JSON */ }
-      if (xhr.status >= 200 && xhr.status < 300) return resolve(body)
+      let parsed = null
+      try { parsed = JSON.parse(xhr.responseText) } catch { /* not JSON */ }
+      if (xhr.status >= 200 && xhr.status < 300) return resolve(parsed)
       const unauth = handle401(true, xhr.status)
-      const detail = detailText(body?.detail) || (xhr.responseText || '').slice(0, 300) || `Upload failed (${xhr.status})`
+      const detail = detailText(parsed?.detail) || (xhr.responseText || '').slice(0, 300) || `Upload failed (${xhr.status})`
       reject(new ApiError(unauth ? 'Your session has expired. Please sign in again.' : detail, { status: xhr.status, unauthorized: unauth }))
     }
-    const form = new FormData()
-    form.append('file', file)
-    xhr.send(form)
+    xhr.onabort = () => reject(new ApiError('Upload cancelled'))
+    signal?.addEventListener('abort', () => xhr.abort(), { once: true })
+    xhr.send(body)
   })
+}
+
+/** One request with the whole file (POST /api/files). Fails behind proxies and tunnels that limit the request size. */
+function upload(file, onProgress) {
+  const form = new FormData()
+  form.append('file', file)
+  return xhrSend('POST', '/api/files', { body: form, onProgress })
+}
+
+const PIECE_TRIES = 20 // tries per piece before giving up
+const PIECE_TIMEOUT = 30000
+const UPLOAD_KEY = 'otter.uploads'
+let activeUploads = 0
+/** True while a file is being sent: the page polls more slowly then, because pieces and polls share one connection. */
+export const isUploading = () => activeUploads > 0
+
+// Unfinished uploads are remembered for this tab. Picking the same file again after a reload continues where it stopped.
+function savedUploads() { try { return JSON.parse(safeGet(UPLOAD_KEY, 'sessionStorage') || '{}') || {} } catch { return {} } }
+function saveUpload(file, id) { const m = savedUploads(); m[`${file.name}|${file.size}`] = id; safeSet(UPLOAD_KEY, JSON.stringify(m), 'sessionStorage') }
+function forgetUpload(file) { const m = savedUploads(); delete m[`${file.name}|${file.size}`]; safeSet(UPLOAD_KEY, Object.keys(m).length ? JSON.stringify(m) : null, 'sessionStorage') }
+
+const RESTART = Symbol('restart')
+
+/** Waits, but ends early (rejecting) when the upload is cancelled. */
+function pause(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new ApiError('Upload cancelled'))
+    const t = setTimeout(resolve, ms)
+    signal?.addEventListener('abort', () => { clearTimeout(t); reject(new ApiError('Upload cancelled')) }, { once: true })
+  })
+}
+
+/** Starts a session, or continues one saved for this same file (after a reload). */
+async function openSession(file, signal) {
+  const saved = savedUploads()[`${file.name}|${file.size}`]
+  if (saved) {
+    try {
+      const s = await request('GET', `/api/uploads/${enc(saved)}`, { timeout: 20000 })
+      if (s?.upload_id && Number(s.size) === file.size) return s
+    } catch (err) { if (err.unauthorized) throw err }
+    forgetUpload(file)
+  }
+  let lastErr
+  for (let i = 0; i < 3; i++) {
+    try {
+      const s = await request('POST', '/api/uploads', { json: { filename: file.name, size: file.size }, timeout: 30000 })
+      saveUpload(file, s.upload_id)
+      return s
+    } catch (err) {
+      if (err.status === 404 || err.status === 405) err.unsupported = true // the route itself is missing: an older server
+      if (!err.network || err.unsupported) throw err
+      lastErr = err
+      await pause(1000 * (i + 1), signal)
+    }
+  }
+  throw lastErr
+}
+
+/** One whole attempt: open a session, send every piece in turn, complete. Throws RESTART when the server lost the session. */
+async function sendPieces(file, session, { onProgress, onNote, signal }) {
+  const size = file.size
+  const id = session.upload_id
+  const piece = Math.max(64 * 1024, Number(session.chunk_size) || 1024 * 1024) // the server's size, never a fixed one
+  let offset = Number(session.received) || 0
+  let tries = 0
+  if (onProgress) onProgress(size ? offset / size : 0)
+  const resync = async () => {
+    try {
+      const s = await request('GET', `/api/uploads/${enc(id)}`, { timeout: 20000 })
+      if (Number.isFinite(Number(s?.received))) offset = Number(s.received)
+    } catch (e) {
+      if (e.status === 404) throw RESTART
+      if (e.unauthorized) throw e
+    }
+  }
+  while (offset < size) {
+    if (signal?.aborted) throw new ApiError('Upload cancelled')
+    const start = offset
+    const end = Math.min(size, start + piece)
+    const n = Math.floor(start / piece) + 1
+    try {
+      const s = await xhrSend('PUT', `/api/uploads/${enc(id)}?offset=${start}`, {
+        body: file.slice(start, end),
+        headers: { 'Content-Type': 'application/octet-stream' },
+        timeout: PIECE_TIMEOUT,
+        signal,
+        onProgress: (f) => { if (onProgress) onProgress((start + f * (end - start)) / size) },
+      })
+      const got = Number(s?.received)
+      offset = Number.isFinite(got) && got > start ? got : end
+      tries = 0
+      if (onNote) onNote('')
+    } catch (err) {
+      if (err.unauthorized || signal?.aborted) throw err
+      if (err.status === 404) throw RESTART // the server lost the upload (restart): start the whole upload again
+      if ([400, 413, 415].includes(err.status)) { err.fatal = true; throw err } // will not get better by trying again
+      if (++tries >= PIECE_TRIES) throw err
+      if (onNote) onNote(`Retrying piece ${n}…`)
+      if (err.status === 408) { await pause(500, signal); continue } // the server dropped a stalled piece: send it again
+      if (err.status === 409) {
+        if (/another piece|in progress/i.test(err.message)) await pause(3000, signal) // the earlier try is still being written
+        else await resync() // wrong offset: continue from what the server has
+        continue
+      }
+      if (err.network || err.status >= 500) {
+        await pause(Math.min(10000, 1000 * 2 ** (tries - 1)), signal) // 1 s, 2 s, 4 s … up to 10 s
+        await resync()
+        continue
+      }
+      throw err
+    }
+  }
+  for (let i = 0; i < 3; i++) {
+    try {
+      const done = await request('POST', `/api/uploads/${enc(id)}/complete`, { timeout: 30000 })
+      if (onProgress) onProgress(1)
+      return done
+    } catch (err) {
+      // No reply may still mean it finished: the next try then finds no session.
+      if (err.status === 404 && i > 0) return { ok: true, message: 'Uploaded' }
+      if (!err.network || i === 2) throw err
+      await pause(1000, signal)
+    }
+  }
+}
+
+/**
+ * Chunked upload (POST /api/uploads, PUT pieces one at a time, POST .../complete). Needed behind a dev tunnel or proxy,
+ * and it survives dropped pieces: after a failure it asks the server how many bytes arrived and continues from there.
+ * Processing starts by itself afterwards, so nothing else is called.
+ */
+async function uploadChunked(file, opts) {
+  let restarts = 0
+  for (;;) {
+    const session = await openSession(file, opts.signal)
+    try {
+      const done = await sendPieces(file, session, opts)
+      forgetUpload(file)
+      return done
+    } catch (err) {
+      if (err === RESTART) {
+        forgetUpload(file)
+        if (++restarts > 3) throw new ApiError('The server keeps losing this upload. Try again later.', { status: 404 })
+        if (opts.onNote) opts.onNote('The server lost the upload. Starting it again…')
+        continue
+      }
+      const cancelled = opts.signal?.aborted
+      if (cancelled || err.fatal) { // nothing to resume: remove the half-sent file from the server
+        forgetUpload(file)
+        request('DELETE', `/api/uploads/${enc(session.upload_id)}`, { timeout: 15000 }).catch(() => {})
+      }
+      throw cancelled ? new ApiError('Upload cancelled') : err
+    }
+  }
+}
+
+/** Uploads one file: chunked when the server supports it, otherwise one request. opts: { onNote, signal }. */
+async function uploadFile(file, onProgress, opts = {}) {
+  activeUploads++
+  try {
+    return await uploadChunked(file, { ...opts, onProgress })
+  } catch (err) {
+    if (err.unsupported) return upload(file, onProgress) // older server without the chunked routes
+    throw err
+  } finally {
+    activeUploads--
+  }
 }
 
 export const api = {
@@ -157,9 +330,18 @@ export const api = {
   login: (username, password) => request('POST', '/api/login', { json: { username, password }, auth: false, timeout: 30000 }),
   files: () => request('GET', '/api/files'),
   upload,
+  uploadFile,
+  isUploading,
   retry: (name) => request('POST', `/api/files/${enc(name)}/retry`),
-  start: () => request('POST', '/api/start', { timeout: 30000 }),
-  stop: () => request('POST', '/api/stop', { timeout: 30000 }), // can take 10 s or more
+  // The AI models reload on these calls (10 to 30 s), so they get 90 s. A timeout does not mean they failed: check with a poll.
+  start: () => request('POST', '/api/start', { timeout: 90000 }),
+  stop: () => request('POST', '/api/stop', { timeout: 90000 }),
+  /** Status, files and new log lines in one request (replaces polling the three separately). */
+  overview: (logSince = 0, logEpoch) => request('GET', `/api/overview?log_since=${Number(logSince) || 0}${logEpoch !== undefined && logEpoch !== null ? `&log_epoch=${enc(logEpoch)}` : ''}`),
+  /** Process this file first. now=true stops what is running and starts it; now=false puts it next in line. */
+  process: (name, { now = true } = {}) => request('POST', `/api/files/${enc(name)}/process?now=${now ? 'true' : 'false'}`, { timeout: 90000 }),
+  /** Deletes the file for good: its audio and its transcript or failure report. Stops it first if it is being processed. */
+  deleteFile: (name) => request('DELETE', `/api/files/${enc(name)}`, { timeout: 90000 }),
   status: () => request('GET', '/api/status'),
   log: () => request('GET', '/api/log'),
   /**

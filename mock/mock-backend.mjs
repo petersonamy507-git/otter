@@ -7,7 +7,7 @@ import { createMock } from './mock-core.mjs'
 
 const PORT = Number(process.env.PORT || 8000)
 const password = process.env.API_PASSWORD || ''
-const mock = createMock({ password, speed: Number(process.env.SPEED || 1), idleMs: Number(process.env.IDLE_MS || 4000) })
+const mock = createMock({ password, speed: Number(process.env.SPEED || 1), idleMs: Number(process.env.IDLE_MS || 4000), autoStart: process.env.AUTOSTART === '1' })
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -44,13 +44,15 @@ http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') { res.writeHead(204, CORS); return res.end() }
   let json
   let upload
+  let rawSize = 0
+  if (req.method === 'PUT') rawSize = (await readBody(req)).length
   if (req.method === 'POST') {
     const buf = await readBody(req)
     const ct = req.headers['content-type'] || ''
     if (ct.includes('application/json')) { try { json = JSON.parse(buf.toString('utf8')) } catch { json = null } }
     else if (ct.includes('multipart/form-data') && url.pathname === '/api/files') upload = parseUpload(buf, ct)
   }
-  const out = await mock.handle({ method: req.method, path: url.pathname.replace(/%2F/gi, '%2F'), auth: req.headers.authorization, query: Object.fromEntries(url.searchParams), json, upload })
+  const out = await mock.handle({ method: req.method, path: url.pathname.replace(/%2F/gi, '%2F'), auth: req.headers.authorization, query: Object.fromEntries(url.searchParams), json, upload, rawSize })
   if (out.binary) {
     const all = Buffer.from(out.binary)
     const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '')

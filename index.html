@@ -67,6 +67,19 @@
           <button class="btn btn-ghost btn-sm" id="retryBtn">Retry now</button>
         </div>
 
+        <div class="banner banner-info" id="pausedBar" hidden>
+          <svg viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
+          <div>
+            <strong>Paused.</strong>
+            <span>New uploads wait until you press Start. Files already queued stay queued.</span>
+          </div>
+          <button class="btn btn-primary btn-sm" id="pausedStart">Start processing</button>
+        </div>
+        <div class="banner" id="noticeBar" hidden>
+          <svg viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01"/><circle cx="12" cy="12" r="9"/></svg>
+          <div><strong>Notice.</strong> <span id="noticeText"></span></div>
+        </div>
+
         <!-- HOME -->
         <section class="view" data-view="home" hidden>
           <div class="hero card" data-mode="off" id="hero">
@@ -170,7 +183,7 @@
           <div class="card settings">
             <h3>Processing</h3>
             <label class="toggle"><input type="checkbox" id="autoStop" /> <span>Stop processing automatically when the queue is empty</span></label>
-            <p class="muted small">The processor keeps running and waiting after it finishes, and processes anything you upload or retry. With this on, it is stopped for you once every queued file is done, so nothing starts again until you press Start. This is a per-browser setting. Everyone shares one processor, so it applies when this page is open.</p>
+            <p class="muted small">The processor keeps running and waiting after it finishes, and processes anything you upload or retry. With this on, it is stopped for you once every queued file is done, so nothing starts again until you press Start. This is a per-browser setting and only applies to older servers. Newer servers (that report a Stopped state) start every upload by themselves until you press Stop, so it does nothing there.</p>
           </div>
           <div class="card settings">
             <h3>Backend connection</h3>

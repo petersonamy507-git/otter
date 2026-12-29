@@ -251,6 +251,8 @@ export function createPlayer({ scope = () => '' } = {}) {
     },
     /** Remember a file (e.g. one just uploaded) so its transcript can play it without asking. */
     remember(transcriptName, file) { known.set(transcriptName, file) },
+    /** Forget everything kept for a deleted transcript (this session and the saved copy in this browser). */
+    purge(transcriptName) { known.delete(transcriptName); persisted.delete(transcriptName); return store.del(keyOf(transcriptName)) },
     /** Keeps the chosen audio when the same transcript is reloaded; drops it for any other. */
     /**
      * src: URL of the server's audio for this transcript, null when the server has none, undefined when unknown.

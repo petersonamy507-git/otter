@@ -1022,3 +1022,17 @@ export function TranscriptPlayer(
 - [ ] No `dangerouslySetInnerHTML`; API text is never treated as HTML
 
 **Test it without the AI step:** upload a small file, press Start, and watch the status and log. If no `OPENAI_API_KEY` is set, the file ends as `failed` with the reason in `error`, which is a good test for the failed state and the Retry button.
+
+
+## 18. Added later: process, delete, chunked upload, paused (taken from the server's `/openapi.json`)
+
+- `StatusResponse` also has `paused` (bool: Stop pauses the queue and uploads wait until Start) and `notice` (string or null).
+- `POST /api/files/{name}/process?now=true|false` (default `true`): `true` stops what is running and starts this file; `false` makes it next. Returns `{ ok, message }`.
+- `DELETE /api/files/{name}`: deletes the audio and transcript (stops processing first if needed). Returns `{ ok, message }`. 404 if unknown.
+- Chunked upload (needed behind a dev tunnel or proxy):
+  1. `POST /api/uploads` with `{ filename, size }` → 201 `{ upload_id, filename, size, received, chunk_size }`
+  2. `PUT /api/uploads/{id}?offset=N` with the raw bytes (`application/octet-stream`) → the session. `offset` must equal `received`
+  3. `GET /api/uploads/{id}` → the session (404 `Upload not found or expired. Start it again`); use it to resume after a dropped piece
+  4. `POST /api/uploads/{id}/complete` → the normal upload response (file queued)
+  5. `DELETE /api/uploads/{id}` cancels it
+- The response shapes of process and delete come from the schema and were not exercised against the real server; the mock backend (`mock/`) implements all of the above (`AUTOSTART=1` mimics start-on-upload).

@@ -184,6 +184,7 @@ export function mountTranscript(root, { onBack, onDownload, onCopy, scope }) {
   return {
     pause() { player.pause() },
     remember(name, file) { player.remember(name, file) },
+    purge(name) { return player.purge(name) },
     reset() { player.load(null) },
     loading(name) { data = null; player.pause(); root.replaceChildren(h('div', { class: 'card tv-body' }, loadingBlock(`Loading ${name}…`, { hint: 'On a slow connection this can take up to 45 seconds.' }))) },
     error(name, message, notFound, onRetry) {
@@ -193,6 +194,6 @@ export function mountTranscript(root, { onBack, onDownload, onCopy, scope }) {
           notFound || !onRetry ? '' : h('div', { class: 'empty compact' }, h('button', { class: 'btn btn-primary btn-sm', onclick: onRetry }, 'Try again'))))
     },
     /** audioSrc: the server's audio URL for this file, or null when it has none. */
-    show(raw, audioSrc) { data = normalize(raw || {}); tab = data.summary || data.chunkSummaries.length ? 'summary' : 'transcript'; player.load(data.name, data.duration, audioSrc); render() },
+    show(raw, audioSrc, openTab) { data = normalize(raw || {}); tab = openTab === 'play' ? 'play' : data.summary || data.chunkSummaries.length ? 'summary' : 'transcript'; player.load(data.name, data.duration, audioSrc); render() },
   }
 }

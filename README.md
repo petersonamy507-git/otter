@@ -1,6 +1,6 @@
 # Otter Console
 
-A Vite (vanilla JS) frontend for the Audio Transcription API. It covers all 12 endpoints. The current reference (endpoints, types, polling rules, screens) is [`docs/api_reference.md`](docs/api_reference.md); `docs/handover_api.md` is the older 5-endpoint version.
+A Vite (vanilla JS) frontend for the Audio Transcription API. It covers all 19 endpoints. The current reference (endpoints, types, polling rules, screens) is [`docs/api_reference.md`](docs/api_reference.md); `docs/handover_api.md` is the older 5-endpoint version.
 
 ## Run it
 
@@ -27,12 +27,16 @@ The mock keeps state in memory and simulates every stage, uploads, retry, transc
 |---|---|
 | `GET /api/health` | On load and when reconnecting. `auth_required` decides whether the login screen appears |
 | `POST /api/login` | Login screen. The token is kept in sessionStorage (it ends with the tab) until it expires |
-| `GET /api/files` | Files page and Home. Polled every 5 s, never overlapping |
+| `GET /api/overview` | **The only poll.** Status, files and new log lines (`log_since` + `log_epoch`) in one request, one at a time: every 2 s while running, 5 s otherwise or while uploading, doubled (up to 15 s) after a slow answer, nothing while the tab is hidden. "Backend not reachable" shows after 3 failed polls in a row. Older servers without it fall back to the three calls below |
+| `GET /api/files` | Older servers only (see overview), and one-off refreshes |
 | `POST /api/files` | Upload (drop zone or picker, one file per request, with progress). Name and type are checked first |
+| `POST /api/uploads`, `PUT /api/uploads/{id}?offset=N`, `GET /api/uploads/{id}`, `POST /api/uploads/{id}/complete`, `DELETE /api/uploads/{id}` | Chunked upload, used for every upload (needed behind a dev tunnel or proxy). Each piece is retried and resumes from the server's `received` count; a failed upload is cancelled. Servers without these routes fall back to `POST /api/files` |
 | `POST /api/files/{name}/retry` | Retry button on failed files |
+| `POST /api/files/{name}/process?now=true` | **Process now** button on queued and failed rows (asks first if another file is running; spinner until `status.current_file` is that file). `now=false` ("up next") is in the API client but has no button |
+| `DELETE /api/files/{name}` | **Delete** button on every row, after a confirm. Removes audio and transcript |
 | `POST /api/start` / `POST /api/stop` | Home. `ok` is always checked; buttons are disabled while a request runs; stop has a 30 s timeout and polling continues until `running` is `false` |
-| `GET /api/status` | Polled every 1.5 s while running (5 s otherwise). Drives the stage tracker, current file and chunk progress |
-| `GET /api/log` | Activity log. Fetched only when `log_line_count` changes |
+| `GET /api/status` | Older servers only (see overview). Drives the stage tracker, current file and chunk progress. `paused: true` shows the **Stopped** banner (uploads wait for Start); `notice` is shown as a banner |
+| `GET /api/log` | Older servers only. The activity log comes from `/api/overview` |
 | `GET /api/transcripts/{name}` | Transcript viewer with Transcript, Conversation, Summary and Keywords tabs. The **Play** tab plays the recording and shows each word as it is spoken (click a word to jump to it). The audio streams from `GET /api/files/{name}/audio` when the file's `has_audio` is true (Range requests, so seeking is instant; when login is on, the token goes in `?access_token=`). Files without server audio (older ones) let you pick the file from your computer instead. The audio is never sent to the server |
 | `GET /api/files/{name}/audio` | Transcript viewer, Play tab: `<audio>` source |
 | `GET /api/transcripts/{name}/download` | Downloaded with `fetch` so the token is sent |
@@ -51,3 +55,11 @@ npm run build   # outputs to dist/
 ```
 
 Keep the API on a private network: with login off it has no protection.
+
+
+## Slow or lossy connections
+
+- Timeouts: polls 15 s, upload pieces 30 s, start/stop/process/delete 90 s. A timeout on delete, process, start or stop is not reported as a failure: the page polls once and shows what the server really did.
+- Uploads send one piece at a time (size from the server), retry each piece up to 20 times with 1, 2, 4 … 10 s waits, continue from the server's `received` count, restart the whole upload if the server lost it (404), and can be cancelled. An unfinished upload is remembered for the tab: pick the same file again after a reload to continue.
+- Queued files say what they wait for (paused, loading the AI models, waiting in line).
+- Avoid testing uploads through a `*.devtunnels.ms` tunnel: it is slow, refuses requests of about 30 MB and drops about 1 request in 3. Use `http://localhost:8080` or the server's LAN address.
