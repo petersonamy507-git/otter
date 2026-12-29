@@ -2,7 +2,7 @@ import './style.css'
 import { api, ApiError, clearToken, getBaseUrl, getDefaultBaseUrl, getDisplayBase, hasToken, setBaseUrl, setToken, setUnauthorizedHandler } from './api.js'
 import { h, loadingBlock } from './dom.js'
 import { mountTranscript } from './transcript.js'
-import { STAGES, copyText, formatBytes, formatDate, stageLabel, str } from './util.js'
+import { STAGES, copyText, formatBytes, formatDate, formatSeconds, stageLabel, str } from './util.js'
 
 const STATUS_POLL_MS = 2000 // while running
 const UPLOAD_POLL_MS = 5000 // while a file is being sent: pieces and polls share one connection
@@ -39,6 +39,7 @@ const S = {
   lastMs: 0,
   logText: '',
   retrying: new Set(),
+  times: new Map(), // file name -> { queued, started, done } in ms, as seen by this page
   processNow: new Map(), // file name -> when Process now was pressed
   deleting: new Set(),
   openTab: '',
@@ -285,6 +286,7 @@ async function doPoll(gen) {
     S.status = next
     S.running = next.running
     S.files = Array.isArray(o.files?.files) ? o.files.files : S.files || []
+    trackTimes(S.files)
     for (const [n, since] of S.processNow) {
       const f = S.files.find((x) => x.name === n)
       if (matchesFile(next.current_file, n, f) || Date.now() - since > PROCESS_NOW_MS) S.processNow.delete(n)
@@ -381,6 +383,37 @@ async function onRetry(file, btn) {
     S.retrying.delete(file.name)
     filesPoller.kick()
   }
+}
+
+/** Remembers when this page first saw each file queued, processing and finished (the server sends no timings). */
+function trackTimes(files) {
+  const now = Date.now()
+  for (const f of files) {
+    let t = S.times.get(f.name)
+    if (f.status === 'queued') {
+      if (!t || t.done) { t = { queued: Date.parse(f.modified_at) || now }; S.times.set(f.name, t) } // re-queued (retry) starts over
+    } else if (f.status === 'processing') {
+      if (!t) { t = { queued: now }; S.times.set(f.name, t) }
+      if (t.done) { t = { queued: now }; S.times.set(f.name, t) }
+      t.started ??= now
+    } else if ((f.status === 'completed' || f.status === 'failed') && t && !t.done) {
+      t.done = now
+      t.started ??= t.queued
+    }
+  }
+  for (const n of [...S.times.keys()]) if (!files.some((f) => f.name === n)) S.times.delete(n)
+}
+
+const dur = (ms) => formatSeconds(Math.max(0, ms) / 1000)
+/** "Queued 1:12", "Processing 0:45", "Took 2:05 (waited 0:30)". Empty when this page did not watch the file. */
+function timeNote(f) {
+  const t = S.times.get(f.name)
+  if (!t) return ''
+  const now = Date.now()
+  if (f.status === 'queued') return `Queued ${dur(now - t.queued)}`
+  if (f.status === 'processing') return `Processing ${dur(now - (t.started ?? now))}`
+  if (t.done) return `${f.status === 'failed' ? 'Failed after' : 'Took'} ${dur(t.done - (t.started ?? t.queued))}${t.started > t.queued + 1000 ? ` (waited ${dur(t.started - t.queued)})` : ''}`
+  return ''
 }
 
 const PROCESS_NOW_MS = 90000
@@ -695,7 +728,7 @@ function renderFiles() {
     const [cls, label] = STATUS_CHIP[f.status] || ['chip', str(f.status) || 'Unknown']
     return h('tr', null,
       h('td', { class: 'fname' }, h('div', { class: 'fn' }, f.name), audioNote(f) ? h('div', { class: 'fsub' }, audioNote(f)) : null),
-      h('td', null, h('span', { class: cls }, label), (f.status === 'queued' || f.status === 'processing') ? h('div', { class: 'fsub' }, fileLabel(f)) : null),
+      h('td', null, h('span', { class: cls }, label), (f.status === 'queued' || f.status === 'processing') ? h('div', { class: 'fsub' }, fileLabel(f)) : null, timeNote(f) ? h('div', { class: 'fsub tm', 'data-name': f.name }, timeNote(f)) : null),
       h('td', null, formatBytes(f.size_bytes)),
       h('td', null, formatDate(f.modified_at)),
       h('td', { class: 'right' }, h('div', { class: 'row-actions' }, fileActions(f))),
@@ -868,6 +901,15 @@ function init() {
     if (document.hidden) stopPollers()
     else { statusPoller.start(); filesPoller.start() }
   })
+
+  // Running timers (queued / processing) tick every second without redrawing the table.
+  setInterval(() => {
+    if (document.hidden || !S.files) return
+    for (const el of document.querySelectorAll('#filesBody .tm')) {
+      const f = S.files.find((x) => x.name === el.dataset.name)
+      if (f && (f.status === 'queued' || f.status === 'processing')) el.textContent = timeNote(f)
+    }
+  }, 1000)
 
   window.addEventListener('hashchange', route)
   route()
