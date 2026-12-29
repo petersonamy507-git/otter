@@ -405,3 +405,28 @@ a.btn { display: inline-flex; }
 .pw-label { font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
 .pw-now { font-size: clamp(30px, 7vw, 56px); font-weight: 700; letter-spacing: -0.02em; color: var(--primary); min-height: 1.3em; overflow-wrap: anywhere; }
 .pw-text { margin: 14px 0 0; font-size: 18px; line-height: 1.9; overflow-wrap: anywhere; }
+
+/* Time column and per-file progress */
+.tcell { font-size: 12.5px; line-height: 1.5; }
+.tline { color: var(--muted); }
+.tline b { color: var(--text-2); font-weight: 600; font-variant-numeric: tabular-nums; }
+.tline.total, .tline.total .tlabel { color: var(--text); font-weight: 600; }
+.tline.total b { color: var(--ok); }
+.fprog { display: flex; align-items: center; gap: 8px; margin-top: 6px; min-width: 150px; }
+.fprog .bar { flex: 1; margin-top: 0; }
+.fprog-num { font-size: 12px; font-weight: 600; color: var(--primary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* Confirmation dialog (src/dialog.js) */
+.btn-danger { background: var(--bad); color: #fff; box-shadow: 0 4px 14px rgba(224, 57, 62, 0.25); }
+.btn-danger:hover:not(:disabled) { background: #c92d32; }
+.modal-backdrop { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; padding: 16px; background: rgba(18, 24, 38, 0.45); backdrop-filter: blur(2px); opacity: 0; transition: opacity 0.15s ease; }
+.modal-backdrop.show { opacity: 1; }
+.modal { width: min(420px, 100%); background: var(--panel); border-radius: 18px; padding: 24px; box-shadow: 0 24px 64px rgba(16, 24, 40, 0.28); text-align: left; transform: translateY(8px) scale(0.98); transition: transform 0.15s ease; }
+.modal-backdrop.show .modal { transform: none; }
+.modal-icon { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; font-weight: 800; font-size: 20px; background: var(--primary-50); color: var(--primary); margin-bottom: 14px; }
+.modal-icon.danger { background: var(--bad-50); color: var(--bad); }
+.modal-title { margin: 0 0 6px; font-size: 18px; font-weight: 700; color: var(--text); overflow-wrap: anywhere; }
+.modal-text { margin: 0; color: var(--text-2); font-size: 14.5px; line-height: 1.55; overflow-wrap: anywhere; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; flex-wrap: wrap; }
+.modal .btn:focus-visible { outline: 3px solid var(--primary-100); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .modal-backdrop, .modal { transition: none; } }

@@ -1,6 +1,7 @@
 import './style.css'
 import { api, ApiError, clearToken, getBaseUrl, getDefaultBaseUrl, getDisplayBase, hasToken, setBaseUrl, setToken, setUnauthorizedHandler } from './api.js'
 import { h, loadingBlock } from './dom.js'
+import { confirmDialog } from './dialog.js'
 import { mountTranscript } from './transcript.js'
 import { STAGES, copyText, formatBytes, formatDate, formatSeconds, stageLabel, str } from './util.js'
 
@@ -232,6 +233,7 @@ function normStatus(s) {
     chunk_total: s.chunk_total ?? null,
     paused: typeof s.paused === 'boolean' ? s.paused : null, // null: an older server that does not say
     notice: str(s.notice) || null,
+    percent: s.percent != null && Number.isFinite(Number(s.percent)) ? Number(s.percent) : null, // how much of the current file is done
   }
 }
 
@@ -286,6 +288,7 @@ async function doPoll(gen) {
     S.status = next
     S.running = next.running
     S.files = Array.isArray(o.files?.files) ? o.files.files : S.files || []
+    S.filesAt = Date.now() // the server's running times are as of now: the page adds what passes after this
     trackTimes(S.files)
     for (const [n, since] of S.processNow) {
       const f = S.files.find((x) => x.name === n)
@@ -320,6 +323,7 @@ async function maybeAutoStop(next, gen) {
     if (gen !== S.gen) return
     const files = Array.isArray(res?.files) ? res.files : []
     S.files = files
+    S.filesAt = Date.now()
     if (files.some((f) => f.status === 'queued' || f.status === 'processing')) return
     await onStop('Every queued file is done, so processing was stopped. It will not start again until you press Start. (Change this in Settings.)')
   } catch (err) { handleErr(err, gen) } finally { S.autoStopping = false; S.idlePolls = 0 }
@@ -405,15 +409,50 @@ function trackTimes(files) {
 }
 
 const dur = (ms) => formatSeconds(Math.max(0, ms) / 1000)
-/** "Queued 1:12", "Processing 0:45", "Took 2:05 (waited 0:30)". Empty when this page did not watch the file. */
-function timeNote(f) {
+const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
+
+/**
+ * The times of one file as [label, "m:ss"] pairs: queued, processing and (when finished) the total.
+ * They come from the server, which records them, so they survive a reload and cover earlier files.
+ * Only an older server without them falls back to what this page has seen itself.
+ */
+function timeParts(f) {
+  const parts = []
+  const add = (label, secs) => { if (secs != null) parts.push([label, formatSeconds(secs)]) }
+  const age = (Date.now() - (S.filesAt || Date.now())) / 1000 // time since the server's numbers were taken
+  if (f.queued_at != null || f.finished_at != null || 'wait_seconds' in f) {
+    const wait = num(f.wait_seconds), proc = num(f.process_seconds), total = num(f.total_seconds)
+    if (f.status === 'queued') add('Queued', wait != null ? wait + age : null)       // still counting
+    else if (f.status === 'processing') { add('Queued', wait); add('Processing', proc != null ? proc + age : null) } // still counting
+    else { add('Queued', wait); add('Processing', proc); add('Total', total) }
+    return parts
+  }
   const t = S.times.get(f.name)
-  if (!t) return ''
+  if (!t) return parts
   const now = Date.now()
-  if (f.status === 'queued') return `Queued ${dur(now - t.queued)}`
-  if (f.status === 'processing') return `Processing ${dur(now - (t.started ?? now))}`
-  if (t.done) return `${f.status === 'failed' ? 'Failed after' : 'Took'} ${dur(t.done - (t.started ?? t.queued))}${t.started > t.queued + 1000 ? ` (waited ${dur(t.started - t.queued)})` : ''}`
-  return ''
+  if (f.status === 'queued') add('Queued', (now - t.queued) / 1000)
+  else if (f.status === 'processing') { if (t.started > t.queued + 1000) add('Queued', (t.started - t.queued) / 1000); add('Processing', (now - (t.started ?? now)) / 1000) }
+  else if (t.done) { add('Queued', (t.started - t.queued) / 1000); add('Processing', (t.done - (t.started ?? t.queued)) / 1000); add('Total', (t.done - t.queued) / 1000) }
+  return parts
+}
+
+/** The Time column of a row: one line per part. A finished file ends with a bold total. */
+function timeEls(f) {
+  const parts = timeParts(f)
+  if (!parts.length) return [h('span', { class: 'muted' }, '–')]
+  return parts.map(([label, value]) => h('div', { class: label === 'Total' ? 'tline total' : 'tline' }, h('span', { class: 'tlabel' }, label), ' ', h('b', null, value)))
+}
+
+/** How much of this file is done, as a bar and a percentage. Only the file being processed has one. */
+function rowProgress(f) {
+  if (f.status !== 'processing') return null
+  const s = S.status
+  const mine = s.current_file ? matchesFile(s.current_file, f.name, f) : true
+  const pct = mine && s.percent != null ? Math.max(1, Math.min(99, s.percent)) : null
+  return h('div', { class: 'fprog' },
+    h('div', { class: pct == null ? 'bar small indeterminate' : 'bar small' }, h('div', { class: 'bar-fill', style: pct == null ? '' : `width:${pct}%` })),
+    h('span', { class: 'fprog-num' }, pct == null ? 'Starting…' : `${pct}% done`),
+  )
 }
 
 const PROCESS_NOW_MS = 90000
@@ -428,7 +467,13 @@ async function onProcessNow(f) {
   if (S.processNow.has(f.name)) return
   const other = S.status.current_file
   if (S.running && S.status.stage !== 'idle' && other && !matchesFile(other, f.name, f)
-      && !window.confirm(`${other} is being processed right now. Process now interrupts it, and it starts again from the beginning later. Continue with ${f.name}?`)) return
+      && !(await confirmDialog({
+        title: `Process ${f.name} now?`,
+        message: `${other} is being processed right now. Processing ${f.name} now stops it, and ${other} starts again from the beginning later.`,
+        confirmLabel: 'Process now',
+        cancelLabel: 'Keep waiting',
+      }))) return
+  if (S.processNow.has(f.name)) return // pressed twice while the dialog was open
   S.processNow.set(f.name, Date.now())
   renderFiles()
   try {
@@ -454,7 +499,14 @@ async function onProcessNow(f) {
 
 async function onDelete(f) {
   if (S.deleting.has(f.name)) return
-  if (!window.confirm(`Delete ${f.name} and its transcript? This cannot be undone.`)) return
+  const busyNow = f.status === 'processing'
+  if (!(await confirmDialog({
+    title: `Delete ${f.name}?`,
+    message: `${busyNow ? 'It is being processed right now, so processing will be stopped. ' : ''}The audio and its transcript will be deleted for good. This cannot be undone.`,
+    confirmLabel: 'Delete',
+    danger: true,
+  }))) return
+  if (S.deleting.has(f.name)) return // pressed twice while the dialog was open
   S.deleting.add(f.name)
   renderFiles()
   try {
@@ -621,7 +673,10 @@ function renderProgress() {
   }
   const idx = STAGES.findIndex((s) => s.key === st.stage)
   const hasChunks = ['transcribing', 'formatting'].includes(st.stage) && st.chunk_total
-  const pct = hasChunks ? Math.max(2, Math.min(100, ((Number(st.chunk_current) - 0.5) / Number(st.chunk_total)) * 100)) : null
+  // The server's overall percent (all stages). Without it (older server) only the chunk stages have one.
+  const overall = st.percent != null ? Math.max(1, Math.min(99, st.percent)) : null
+  const pct = overall ?? (hasChunks ? Math.max(2, Math.min(100, ((Number(st.chunk_current) - 0.5) / Number(st.chunk_total)) * 100)) : null)
+  const detail = [pct != null ? `${Math.round(pct)}% done` : null, hasChunks ? `chunk ${st.chunk_current} of ${st.chunk_total}` : null].filter(Boolean).join(' · ') || 'Working…'
   body.replaceChildren(
     h('div', { class: 'file-row' },
       h('div', { class: 'file-icon' }, h('span', { class: 'fi-note' }, '♪')),
@@ -629,8 +684,8 @@ function renderProgress() {
     ),
     h('ol', { class: 'stepper steps7' }, STAGES.map((s, i) => h('li', { class: i < idx ? 'done' : i === idx ? 'active' : '' }, h('span', { class: 'step-dot' }), h('span', null, s.short)))),
     h('div', { class: 'bar-row' },
-      h('div', { class: 'bar-label' }, h('span', null, stageLabel(st.stage, true)), h('span', { class: 'bar-num' }, hasChunks ? `Chunk ${st.chunk_current} of ${st.chunk_total}` : 'Working…')),
-      h('div', { class: `bar${hasChunks ? '' : ' indeterminate'}` }, h('div', { class: 'bar-fill', style: hasChunks ? `width:${pct}%` : '' })),
+      h('div', { class: 'bar-label' }, h('span', null, stageLabel(st.stage, true)), h('span', { class: 'bar-num' }, detail)),
+      h('div', { class: `bar${pct != null ? '' : ' indeterminate'}` }, h('div', { class: 'bar-fill', style: pct != null ? `width:${pct}%` : '' })),
     ),
     h('p', { class: 'muted small' }, 'Short stages can pass between checks, so a step may be skipped on screen.'),
   )
@@ -663,6 +718,19 @@ function renderQueueHint() {
   )
 }
 
+/**
+ * "Process now" only helps when this file would not start by itself soon: processing is stopped, or another
+ * file is being processed and this one should jump the queue. While the processor is loading or picking its
+ * next file it takes the queue by itself, and pressing the button would only restart the loading.
+ */
+function canProcessNow(f) {
+  if (f.can_retry) return true // a failed file is not in line
+  if (f.status !== 'queued') return false
+  const s = S.status
+  if (s.paused || !s.running) return true
+  return !!s.current_file && s.stage !== 'idle' && !matchesFile(s.current_file, f.name, f)
+}
+
 function fileActions(f, compact = false) {
   const acts = []
   if (f.has_transcript) {
@@ -673,7 +741,7 @@ function fileActions(f, compact = false) {
     acts.push(h('a', { class: 'btn btn-ghost btn-sm', href: `#/transcripts/${encodeURIComponent(f.name)}`, onclick: () => { S.openTab = 'play' } }, '▶ Play'))
   }
   if (f.can_retry) acts.push(h('button', { class: 'btn btn-danger-soft btn-sm', disabled: S.retrying.has(f.name), onclick: (e) => onRetry(f, e.currentTarget) }, 'Retry'))
-  if (!compact && (f.status === 'queued' || f.can_retry) && (f.has_audio ?? !!f.filename) && f.status !== 'processing') {
+  if (!compact && canProcessNow(f) && (f.has_audio ?? !!f.filename) && f.status !== 'processing') {
     const busy = S.processNow.has(f.name)
     acts.push(h('button', { class: `btn btn-primary btn-sm${busy ? ' is-loading' : ''}`, disabled: busy, onclick: (e) => onProcessNow(f) }, busy ? 'Starting…' : 'Process now'))
   }
@@ -728,14 +796,15 @@ function renderFiles() {
     const [cls, label] = STATUS_CHIP[f.status] || ['chip', str(f.status) || 'Unknown']
     return h('tr', null,
       h('td', { class: 'fname' }, h('div', { class: 'fn' }, f.name), audioNote(f) ? h('div', { class: 'fsub' }, audioNote(f)) : null),
-      h('td', null, h('span', { class: cls }, label), (f.status === 'queued' || f.status === 'processing') ? h('div', { class: 'fsub' }, fileLabel(f)) : null, timeNote(f) ? h('div', { class: 'fsub tm', 'data-name': f.name }, timeNote(f)) : null),
+      h('td', null, h('span', { class: cls }, label), (f.status === 'queued' || f.status === 'processing') ? h('div', { class: 'fsub' }, fileLabel(f)) : null, rowProgress(f)),
+      h('td', { class: 'tm tcell', 'data-name': f.name }, timeEls(f)),
       h('td', null, formatBytes(f.size_bytes)),
       h('td', null, formatDate(f.modified_at)),
       h('td', { class: 'right' }, h('div', { class: 'row-actions' }, fileActions(f))),
     )
   })
   const waiting = !files && S.authed && S.connected
-  body.replaceChildren(...(waiting ? [h('tr', null, h('td', { colSpan: 5 }, loadingBlock('Loading files…', { compact: true })))] : rows))
+  body.replaceChildren(...(waiting ? [h('tr', null, h('td', { colSpan: 6 }, loadingBlock('Loading files…', { compact: true })))] : rows))
   $('filesEmpty').hidden = !files || files.length > 0
   $('filesMeta').textContent = files ? `${files.length} file${files.length === 1 ? '' : 's'}` : 'Loading…'
 
@@ -907,7 +976,7 @@ function init() {
     if (document.hidden || !S.files) return
     for (const el of document.querySelectorAll('#filesBody .tm')) {
       const f = S.files.find((x) => x.name === el.dataset.name)
-      if (f && (f.status === 'queued' || f.status === 'processing')) el.textContent = timeNote(f)
+      if (f && (f.status === 'queued' || f.status === 'processing')) el.replaceChildren(...timeEls(f))
     }
   }, 1000)
 
